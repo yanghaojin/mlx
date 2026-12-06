@@ -7,6 +7,7 @@
 #include "cuda_jit_sources.h"
 
 #include <cstdlib>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <shared_mutex>
@@ -108,12 +109,40 @@ const std::vector<std::string>& include_path_args() {
   return cached_args;
 }
 
-// Get the cache directory for storing compiled results.
+// Owner-only permissions for what the cache holds (gbx: compiled kernels and
+// their sources stay in the user's own directory, not in a shared /tmp).
+constexpr auto kOwnerDir = std::filesystem::perms::owner_all;
+constexpr auto kOwnerFile =
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write;
+
+// Create |dir| and any missing parents, each new one 0700.
+bool create_owner_directories(const std::filesystem::path& dir) {
+  std::error_code error;
+  if (std::filesystem::exists(dir, error)) {
+    return true;
+  }
+  if (dir.has_parent_path() && dir.parent_path() != dir &&
+      !create_owner_directories(dir.parent_path())) {
+    return false;
+  }
+  if (!std::filesystem::create_directory(dir, error) &&
+      !std::filesystem::exists(dir, error)) {
+    return false;
+  }
+  std::filesystem::permissions(dir, kOwnerDir, error);
+  return true;
+}
+
+// Get the cache directory for storing compiled results: MLX_PTX_CACHE_DIR if
+// set, else (gbx) ~/.libra/cache/mlx-ptx/<version>, else the temp directory.
 const std::filesystem::path& ptx_cache_dir() {
   static std::filesystem::path cache = []() -> std::filesystem::path {
     std::filesystem::path cache;
     if (auto c = std::getenv("MLX_PTX_CACHE_DIR"); c) {
       cache = c;
+    } else if (auto home = std::getenv("HOME"); home && *home) {
+      cache = std::filesystem::path(home) / ".libra" / "cache" / "mlx-ptx" /
+          version();
     } else {
       cache =
           std::filesystem::temp_directory_path() / "mlx" / version() / "ptx";
@@ -130,15 +159,38 @@ const std::filesystem::path& ptx_cache_dir() {
     }
 #endif
 
-    if (!std::filesystem::exists(cache)) {
-      std::error_code error;
-      if (!std::filesystem::create_directories(cache, error)) {
-        return std::filesystem::path();
-      }
+    if (!create_owner_directories(cache)) {
+      return std::filesystem::path();
     }
     return cache;
   }();
   return cache;
+}
+
+// Write |data| to |path| owner-only and atomically: a temporary file in the
+// same directory renamed over |path|, so a reader never sees half a file.
+void write_owner_file(
+    const std::filesystem::path& path,
+    const std::string& data) {
+  auto tmp = path;
+  tmp += fmt::format(".tmp{}", static_cast<long>(getpid()));
+  std::error_code error;
+  {
+    std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
+    std::filesystem::permissions(tmp, kOwnerFile, error);
+    if (!data.empty()) {
+      file.write(data.data(), data.size());
+    }
+    if (!file.good()) {
+      file.close();
+      std::filesystem::remove(tmp, error);
+      return;
+    }
+  }
+  std::filesystem::rename(tmp, path, error);
+  if (error) {
+    std::filesystem::remove(tmp, error);
+  }
 }
 
 std::filesystem::path get_ptx_path(
@@ -209,23 +261,21 @@ void write_cached_ptx(
 
   // Ensure that the directory exists
   auto parent = ptx_path.parent_path();
-  if (parent != cache_dir) {
-    std::filesystem::create_directories(parent);
+  if (parent != cache_dir && !create_owner_directories(parent)) {
+    return;
   }
 
-  // Write the compiled code and mangled names
-  std::ofstream ptx_file(ptx_path, std::ios::binary);
-  if (!ptx.empty()) {
-    ptx_file.write(&ptx.front(), ptx.size());
-  }
-  std::ofstream txt_file(ptx_path.replace_extension(".txt"), std::ios::binary);
+  // The generated code and the mangled names first, the compiled code last: a
+  // reader takes an entry once its .ptx is there, and the names with it.
+  write_owner_file(
+      std::filesystem::path(ptx_path).replace_extension(".cu"), source_code);
+  std::string names;
   for (const auto& [name, mangled] : ptx_kernels) {
-    txt_file << name << "\t" << mangled << std::endl;
+    names += name + "\t" + mangled + "\n";
   }
-
-  // Write the generated code
-  std::ofstream source_file(ptx_path.replace_extension(".cu"));
-  source_file << source_code;
+  write_owner_file(
+      std::filesystem::path(ptx_path).replace_extension(".txt"), names);
+  write_owner_file(ptx_path, ptx);
 }
 
 // Return if |device|'s version is not newer than |major|.|minor| version.

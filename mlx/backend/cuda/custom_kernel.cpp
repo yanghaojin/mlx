@@ -319,7 +319,10 @@ void CustomKernel::eval_gpu(
         return std::make_tuple(
             is_precompiled_, source_, std::vector{kernel_name});
       },
-      false);
+      // gbx: kept on disk as well, keyed by the name (template arguments
+      // included) and a hash of the generated source, so a kernel compiled
+      // once (~0.85 s on a GB10) is not compiled again in every process.
+      true);
 
   // Make the arguments
   cu::KernelArgs args;
